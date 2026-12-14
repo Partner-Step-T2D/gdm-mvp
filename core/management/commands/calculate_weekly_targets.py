@@ -3,7 +3,7 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 from datetime import date, timedelta
 from core.models import Participant
-from goals.targets import run_weekly_algorithm, is_target_day, _log_status_flag
+from goals.targets import run_weekly_algorithm, is_target_day, _log_status_flag, get_step_data_for_week
 from goals.notifications import send_goal_notification, create_message_history_entry
 import logging
 
@@ -127,6 +127,15 @@ class Command(BaseCommand):
             today = date.today()
             today_str = today.strftime('%Y-%m-%d')
 
+            # Only calculate on the participant's target day. The main loop already filters
+            # for this; the check matters for --participant-id, which skips that filter.
+            if not participant.start_date or not is_target_day(participant.start_date):
+                self.stdout.write(
+                    f"  {participant.user.email}: Today is not a target day - skipping"
+                )
+                result['status'] = 'no_target'
+                return result
+
             # Check if target already exists for today
             targets = participant.targets or {}
             if today_str in targets and targets[today_str].get('new_target'):
@@ -152,15 +161,15 @@ class Command(BaseCommand):
             )
 
             if not has_today_data:
-                # No data for today - check if it's time for fallback (17:00 or later Toronto time)
+                # No data for today - check if it's time for fallback (23:00 or later Toronto time)
                 from zoneinfo import ZoneInfo
-                
+
                 now_utc = timezone.now()
                 toronto_tz = ZoneInfo('America/Toronto')
                 now_toronto = now_utc.astimezone(toronto_tz)
-                
+
                 if now_toronto.hour >= 23:
-                    # It's 5 PM or later - use fallback logic
+                    # It's 23:00 or later - use fallback logic
                     self.stdout.write(
                         self.style.WARNING(
                             f"⚠  {participant.user.email}: No data for target day by 23:00 - using fallback logic"
@@ -168,7 +177,7 @@ class Command(BaseCommand):
                     )
                     return self.calculate_with_fallback(participant, skip_notifications)
                 else:
-                    # Not 5 PM yet - wait for next hour
+                    # Not 23:00 yet - wait for next hour
                     self.stdout.write(
                         self.style.WARNING(
                             f"⚠  {participant.user.email}: No step data from today yet (currently {now_toronto.strftime('%H:%M')} Toronto time) - skipping calculation"
@@ -191,14 +200,14 @@ class Command(BaseCommand):
                 # Handle notification
                 if not skip_notifications:
                     notification_result = send_goal_notification(participant, goal_data)
-                    
+
                     if notification_result['success']:
                         result['notification_sent'] = True
                         self.stdout.write(f"  → Notification sent successfully")
-                        
+
                         # FIXED: Clear notification errors using helper function
                         _log_status_flag(participant, "send_notification_fail")
-                        
+
                     else:
                         result['notification_failed'] = True
                         result['error_details'] = notification_result['error_message']
@@ -207,42 +216,52 @@ class Command(BaseCommand):
                                 f"  → Notification failed: {notification_result['error_message']}"
                             )
                         )
-                        
+
                         # FIXED: Log error using helper function
                         _log_status_flag(
                             participant,
                             "send_notification_fail",
                             notification_result['error_message']
                         )
-                    
+
                     # Add to message history (regardless of email success)
                     message_entry = create_message_history_entry(
-                        notification_result, 
-                        goal_data, 
+                        notification_result,
+                        goal_data,
                         participant.language
                     )
-                    
+
                     # FIXED: Use copy/reassign pattern for JSONField
                     message_history = (participant.message_history or []).copy()
                     message_history.append(message_entry)
                     participant.message_history = message_history
-                    
+
                     # Save participant with message history (status_flags already saved by _log_status_flag)
                     participant.save(update_fields=['message_history'])
                     logger.info(f"Message logged for participant {participant.id}")
-                        
+
                 else:
                     self.stdout.write(f"  → Notification skipped")
 
                 return result
             else:
+                # Target-day data is in, but the completed week has fewer than 4 valid days
+                # (days under 1000 steps don't count). Skip the week and keep the previous
+                # target, exactly as the fallback does, so the participant still gets a message.
+                week_start = today - timedelta(days=7)
+                week_end = today - timedelta(days=1)
+                valid_days = len(get_step_data_for_week(daily_steps, week_start, week_end))
                 self.stdout.write(
                     self.style.WARNING(
-                        f"⚠  {participant.user.email}: No target calculated (insufficient data or first week)"
+                        f"⚠  {participant.user.email}: Only {valid_days} valid day(s) of data - skipping week, keeping previous target"
                     )
                 )
-                result['status'] = 'no_target'
-                return result
+                return self.skip_week(
+                    participant,
+                    valid_days,
+                    f'Less than 4 valid days of data ({valid_days} days)',
+                    skip_notifications
+                )
 
         except Exception as e:
             self.stdout.write(
@@ -251,7 +270,7 @@ class Command(BaseCommand):
             logger.exception(f"Error calculating target for participant {participant.id}")
             result['status'] = 'error'
             return result
-    
+
     def calculate_with_fallback(self, participant, skip_notifications=False):
         """
         Fallback logic when target day has no data by 23:00.
@@ -265,42 +284,42 @@ class Command(BaseCommand):
             'notification_failed': False,
             'error_details': None
         }
-        
+
         try:
             today = date.today()
             today_str = today.strftime('%Y-%m-%d')
-            
+
             # Count days with data in the past 7 days (not including today)
             daily_steps = participant.daily_steps or []
-            
+
             def safe_int(value, default=0):
                 """Safely convert value to int"""
                 try:
                     return int(value) if value else default
                 except (ValueError, TypeError):
                     return default
-            
+
             # Get past 7 days (yesterday and 6 days before)
             past_7_days = [today - timedelta(days=i) for i in range(1, 8)]
             days_with_data = []
-            
+
             for check_date in past_7_days:
                 check_date_str = check_date.strftime('%Y-%m-%d')
                 for entry in daily_steps:
                     if entry.get('date') == check_date_str and safe_int(entry.get('value')) > 0:
                         days_with_data.append(check_date_str)
                         break
-            
+
             days_count = len(days_with_data)
             # The most recent day with data may be incomplete and is excluded
             # from the average, so only the remaining days count as complete
             complete_days = max(days_count - 1, 0)
-            
+
             self.stdout.write(
                 f"    Found {days_count} day(s) with data in past 7 days "
                 f"({complete_days} complete, last day excluded)"
             )
-            
+
             if complete_days >= 4:
                 # Sufficient data - calculate from partial week
                 self.stdout.write(
@@ -308,24 +327,30 @@ class Command(BaseCommand):
                         f"  ✓ {participant.user.email}: Using {complete_days} complete days of data for calculation"
                     )
                 )
-                
+
                 # Call run_weekly_algorithm with fallback mode
                 goal_data = run_weekly_algorithm(participant, use_fallback=True, fallback_days_count=complete_days)
-                
+
                 if not goal_data:
+                    # Enough days had steps, but fewer than 4 complete days reached 1000 steps.
+                    # Skip the week rather than leaving the participant with nothing.
                     self.stdout.write(
-                        self.style.ERROR(
-                            f"    ✗ Failed to calculate target from {complete_days} complete days of data"
+                        self.style.WARNING(
+                            f"  ⚠  {participant.user.email}: Fewer than 4 valid complete days - skipping week, keeping previous target"
                         )
                     )
-                    result['status'] = 'no_target'
-                    return result
-                
+                    return self.skip_week(
+                        participant,
+                        complete_days,
+                        f'Less than 4 valid complete days of data ({complete_days} days with steps)',
+                        skip_notifications
+                    )
+
                 # CRITICAL VALIDATION: Verify the target was actually saved with correct metadata
                 # Refresh participant from database to get latest targets
                 participant.refresh_from_db()
                 targets = participant.targets or {}
-                
+
                 if today_str not in targets:
                     self.stdout.write(
                         self.style.ERROR(
@@ -335,9 +360,9 @@ class Command(BaseCommand):
                     result['status'] = 'error'
                     result['error_details'] = 'Target not persisted to database'
                     return result
-                
+
                 saved_target = targets[today_str]
-                
+
                 # Verify it has the partial_data metadata
                 if saved_target.get('calculation_method') != 'partial_data':
                     self.stdout.write(
@@ -348,14 +373,14 @@ class Command(BaseCommand):
                     result['status'] = 'error'
                     result['error_details'] = 'Target missing calculation_method metadata'
                     return result
-                
+
                 if saved_target.get('days_with_data') != complete_days:
                     self.stdout.write(
                         self.style.WARNING(
                             f"    ⚠ Target saved but days_with_data mismatch (expected {complete_days}, got {saved_target.get('days_with_data')})"
                         )
                     )
-                
+
                 # Validation passed
                 self.stdout.write(
                     self.style.SUCCESS(
@@ -363,11 +388,11 @@ class Command(BaseCommand):
                     )
                 )
                 result['status'] = 'success'
-                
+
                 # Send notification
                 if not skip_notifications:
                     notification_result = send_goal_notification(participant, goal_data)
-                    
+
                     if notification_result['success']:
                         result['notification_sent'] = True
                         self.stdout.write(f"    → Notification sent")
@@ -385,20 +410,20 @@ class Command(BaseCommand):
                             "send_notification_fail",
                             notification_result['error_message']
                         )
-                    
+
                     # Add to message history
                     message_entry = create_message_history_entry(
-                        notification_result, 
-                        goal_data, 
+                        notification_result,
+                        goal_data,
                         participant.language
                     )
                     message_history = (participant.message_history or []).copy()
                     message_history.append(message_entry)
                     participant.message_history = message_history
                     participant.save(update_fields=['message_history'])
-                
+
                 return result
-                    
+
             else:
                 # Insufficient data - skip this week
                 self.stdout.write(
@@ -406,87 +431,13 @@ class Command(BaseCommand):
                         f"  ⚠  {participant.user.email}: Only {complete_days} complete day(s) of data - skipping week, keeping previous target"
                     )
                 )
-                
-                # Get previous target
-                targets = participant.targets or {}
-                previous_target = None
-                
-                # Find most recent valid target (skip back over any previous skipped weeks)
-                check_date = today - timedelta(days=7)
-                for _ in range(10):  # Check up to 10 weeks back
-                    check_date_str = check_date.strftime('%Y-%m-%d')
-                    if check_date_str in targets:
-                        target_data = targets[check_date_str]
-                        if target_data.get('calculation_method') != 'skipped_week':
-                            previous_target = target_data.get('new_target')
-                            break
-                    check_date -= timedelta(days=7)
-                
-                if previous_target is None:
-                    self.stdout.write(
-                        self.style.ERROR(
-                            f"    ✗ No previous target found - cannot skip week"
-                        )
-                    )
-                    result['status'] = 'error'
-                    return result
-                
-                # Save skipped week with previous target
-                targets[today_str] = {
-                    'new_target': previous_target,
-                    'average_steps': 'insufficient data',
-                    'previous_target': previous_target,
-                    'target_was_met': None,
-                    'calculation_method': 'skipped_week',
-                    'days_with_data': complete_days,
-                    'reason': f'Less than 4 complete days of data ({complete_days} days)'
-                }
-                participant.targets = targets
-                participant.save(update_fields=['targets'])
-                
-                # Create goal_data for notification
-                goal_data = {
-                    'new_target': previous_target,
-                    'average_steps': 'insufficient data',
-                    'target_was_met': None,
-                    'previous_target': previous_target
-                }
-                
-                self.stdout.write(
-                    f"    → Week skipped, continuing with target: {previous_target} steps/day"
+                return self.skip_week(
+                    participant,
+                    complete_days,
+                    f'Less than 4 complete days of data ({complete_days} days)',
+                    skip_notifications
                 )
-                result['status'] = 'skipped_week'
-                
-                # Send notification about skipped week
-                if not skip_notifications:
-                    notification_result = send_goal_notification(participant, goal_data)
-                    
-                    if notification_result['success']:
-                        result['notification_sent'] = True
-                        self.stdout.write(f"    → Notification sent")
-                        _log_status_flag(participant, "send_notification_fail")
-                    else:
-                        result['notification_failed'] = True
-                        result['error_details'] = notification_result['error_message']
-                        _log_status_flag(
-                            participant,
-                            "send_notification_fail",
-                            notification_result['error_message']
-                        )
-                    
-                    # Add to message history
-                    message_entry = create_message_history_entry(
-                        notification_result, 
-                        goal_data, 
-                        participant.language
-                    )
-                    message_history = (participant.message_history or []).copy()
-                    message_history.append(message_entry)
-                    participant.message_history = message_history
-                    participant.save(update_fields=['message_history'])
-                
-                return result
-                
+
         except Exception as e:
             self.stdout.write(
                 self.style.ERROR(f"    ✗ Fallback calculation failed: {str(e)}")
@@ -495,3 +446,9 @@ class Command(BaseCommand):
             result['status'] = 'error'
             result['error_details'] = str(e)
             return result
+
+    def skip_week(self, participant, days_count, reason, skip_notifications=False):
+        """
+        Skip this week: keep the previous target, save a skipped_week entry for today,
+        and send the "not enough data" message. Used by both the normal path and the fallback.
+ 

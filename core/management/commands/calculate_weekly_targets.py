@@ -451,4 +451,96 @@ class Command(BaseCommand):
         """
         Skip this week: keep the previous target, save a skipped_week entry for today,
         and send the "not enough data" message. Used by both the normal path and the fallback.
- 
+        """
+        result = {
+            'status': None,
+            'notification_sent': False,
+            'notification_failed': False,
+            'error_details': None
+        }
+
+        today = date.today()
+        today_str = today.strftime('%Y-%m-%d')
+
+        # Get previous target
+        targets = participant.targets or {}
+        previous_target = None
+
+        # Find most recent valid target (skip back over any previous skipped weeks)
+        check_date = today - timedelta(days=7)
+        for _ in range(10):  # Check up to 10 weeks back
+            check_date_str = check_date.strftime('%Y-%m-%d')
+            if check_date_str in targets:
+                target_data = targets[check_date_str]
+                if target_data.get('calculation_method') != 'skipped_week':
+                    previous_target = target_data.get('new_target')
+                    break
+            check_date -= timedelta(days=7)
+
+        if previous_target is None:
+            self.stdout.write(
+                self.style.ERROR(
+                    f"    ✗ No previous target found - cannot skip week"
+                )
+            )
+            result['status'] = 'error'
+            return result
+
+        # Save skipped week with previous target
+        targets[today_str] = {
+            'new_target': previous_target,
+            'average_steps': 'insufficient data',
+            'previous_target': previous_target,
+            'target_was_met': None,
+            'calculation_method': 'skipped_week',
+            'days_with_data': days_count,
+            'reason': reason
+        }
+        participant.targets = targets
+        participant.save(update_fields=['targets'])
+
+        # The week was handled (skipped), so clear any "insufficient data" calculation error
+        _log_status_flag(participant, "target_calculation_fail")
+
+        # Create goal_data for notification
+        goal_data = {
+            'new_target': previous_target,
+            'average_steps': 'insufficient data',
+            'target_was_met': None,
+            'previous_target': previous_target
+        }
+
+        self.stdout.write(
+            f"    → Week skipped, continuing with target: {previous_target} steps/day"
+        )
+        result['status'] = 'skipped_week'
+
+        # Send notification about skipped week
+        if not skip_notifications:
+            notification_result = send_goal_notification(participant, goal_data)
+
+            if notification_result['success']:
+                result['notification_sent'] = True
+                self.stdout.write(f"    → Notification sent")
+                _log_status_flag(participant, "send_notification_fail")
+            else:
+                result['notification_failed'] = True
+                result['error_details'] = notification_result['error_message']
+                _log_status_flag(
+                    participant,
+                    "send_notification_fail",
+                    notification_result['error_message']
+                )
+
+            # Add to message history
+            message_entry = create_message_history_entry(
+                notification_result,
+                goal_data,
+                participant.language
+            )
+            message_history = (participant.message_history or []).copy()
+            message_history.append(message_entry)
+            participant.message_history = message_history
+            participant.save(update_fields=['message_history'])
+
+        return result
